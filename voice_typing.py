@@ -31,6 +31,7 @@ from faster_whisper.vad import VadOptions, collect_chunks, get_speech_timestamps
 # =====================================================================
 BASE_DIR = r"d:\MY PROJECT\VoiceTyping"
 LOG_PATH = os.path.join(BASE_DIR, "voice_typing.log")
+CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 WORKER_SCRIPT = os.path.join(BASE_DIR, "whisper_worker.py")
 WHISPER_CLI = r"C:\tools\whisper-cpp\whisper-cli.exe"
 MODEL_PATH = r"C:\tools\whisper-models\ggml-large-v3-turbo-q5_0.bin"
@@ -54,7 +55,7 @@ LIVE_MIN_NEW_FRAMES = 7        # Minimal ~224 ms suara baru sejak live decode te
 MAX_UTTERANCE_SEC = 22.0       # Batas aman sebelum batas 30 detik Whisper
 PAD_SILENCE_SECONDS = 0.20
 MIN_HOLD_SECONDS = 0.18
-LALT_HOLD_DELAY_SEC = 0.17
+LALT_HOLD_DELAY_SEC = 0.22
 
 PROTECTED_CAPITAL_WORDS = {
     "Antigravity", "Windows", "PC", "Alt", "AI", "API", "ID", "EN",
@@ -100,10 +101,17 @@ kernel32 = ctypes.windll.kernel32
 gdi32 = ctypes.windll.gdi32
 
 WH_KEYBOARD_LL = 13
+WH_MOUSE_LL = 14
 WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
 WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
+
+WM_LBUTTONDOWN = 0x0201
+WM_RBUTTONDOWN = 0x0204
+WM_MBUTTONDOWN = 0x0207
+WM_MOUSEWHEEL = 0x020A
+WM_MOUSEHWHEEL = 0x020E
 
 VK_MENU = 0x12
 VK_LMENU = 0xA4
@@ -728,11 +736,40 @@ class VoiceTypingApp:
         self.tray_icon = None
         self._icon_cache = {}
         self.hook_id = None
+        self.mouse_hook_id = None
         self._hook_proc_ref = None
+        self._mouse_hook_proc_ref = None
+        self.trigger_mode = self._load_trigger_mode()  # "both_alt" | "ralt_only" | "rctrl_only"
         self.hook_event_queue = queue.Queue()
         self.hud = FloatingHUD()
         self.worker_client = WarmWhisperClient()
         self.vad_model = get_vad_model()
+
+    def _load_trigger_mode(self) -> str:
+        try:
+            if os.path.exists(CONFIG_PATH):
+                with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                    mode = json.load(f).get("trigger_mode", "both_alt")
+                    if mode in ("both_alt", "ralt_only", "rctrl_only"):
+                        return mode
+        except Exception:
+            pass
+        return "both_alt"
+
+    def set_trigger_mode(self, mode: str):
+        self.trigger_mode = mode
+        try:
+            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+                json.dump({"trigger_mode": mode}, f)
+        except Exception as e:
+            logging.warning("Failed to save config: %s", e)
+        labels = {
+            "both_alt": "Tombol: Alt Kiri & Kanan",
+            "ralt_only": "Tombol: Alt Kanan Saja",
+            "rctrl_only": "Tombol: Right Ctrl",
+        }
+        self.hud.set_state("notice", labels.get(mode, mode), "#10B981", duration=1.8)
+        logging.info("Trigger mode changed to: %s", mode)
 
     def _build_icon_cache(self):
         for color in ("#10B981", "#3B82F6", "#EF4444", "#FF6B35"):
@@ -836,6 +873,18 @@ class VoiceTypingApp:
                 silence_frames = 0
                 last_live_time = time.time()
                 last_live_speech_frames = 0
+                continue
+
+            if msg_type == "ABORT":
+                recording_active = False
+                utterance_active = False
+                utterance_frames = []
+                speech_frames = 0
+                silence_frames = 0
+                lead_in.clear()
+                if not self._is_asr_busy():
+                    self.hud.set_state("hidden")
+                self.update_tray_state()
                 continue
 
             if msg_type == "STOP":
@@ -1081,9 +1130,6 @@ class VoiceTypingApp:
         self.audio_frame_queue.put(("START", (self.session_id, self.translate_en)))
         self.update_tray_state()
 
-        if trigger_key == "LALT":
-            send_key_events([(VK_DUMMY, False), (VK_DUMMY, True)])
-
         mode_tag = "ID → EN" if self.translate_en else "LIVE ID"
         accent = "#3B82F6" if self.translate_en else "#FF5A1F"
         self.hud.set_state("recording", f"Mendengarkan · {mode_tag}", accent)
@@ -1099,6 +1145,18 @@ class VoiceTypingApp:
         play_soft_chime(540.0, 0.04)
         self.audio_frame_queue.put(("STOP", hold_duration))
         logging.info("Recording stopped (hold=%.2fs)", hold_duration)
+
+    def abort_recording(self):
+        """Batalkan rekaman tanpa memproses/paste saat Alt+Scroll atau Alt+Click terdeteksi."""
+        if not self.is_recording:
+            return
+        self.is_recording = False
+        self.record_trigger_key = None
+        self.emitter.reset()
+        with self.asr_lock:
+            self.live_snapshot = None
+        self.audio_frame_queue.put(("ABORT", None))
+        logging.info("Recording aborted (Alt + mouse/key combo detected)")
 
     def _schedule_clipboard_restore(self):
         with self.paste_lock:
@@ -1197,6 +1255,10 @@ class VoiceTypingApp:
                         self.stop_recording()
                 elif ev_type == "CANCEL_LALT_TIMER":
                     self._cancel_lalt_timer()
+                elif ev_type == "ABORT_COMBO":
+                    self._cancel_lalt_timer()
+                    if self.is_recording and self.record_trigger_key == "LALT":
+                        self.abort_recording()
             except Exception as e:
                 logging.error("Hook event worker error (%s): %s", ev_type, e)
             finally:
@@ -1207,7 +1269,10 @@ class VoiceTypingApp:
             time.sleep(0.15)
             if self.is_recording:
                 now = time.time()
-                trigger_vk = VK_RMENU if self.record_trigger_key == "RALT" else VK_LMENU
+                trigger_vk = {
+                    "RALT": VK_RMENU,
+                    "RCTRL": VK_RCONTROL,
+                }.get(self.record_trigger_key, VK_LMENU)
                 key_held = bool(user32.GetAsyncKeyState(trigger_vk) & 0x8000)
                 if (now - self.press_time) > 1.2 and (now - self.last_alt_event_time) > 1.2 and not key_held:
                     logging.warning("Watchdog auto-stop triggered (missed keyup)")
@@ -1237,6 +1302,17 @@ class VoiceTypingApp:
                     )
 
                     if vk in (VK_LCONTROL, VK_RCONTROL, VK_CONTROL):
+                        is_right_ctrl = (vk == VK_RCONTROL) or (vk == VK_CONTROL and bool(flags & LLKHF_EXTENDED))
+                        if self.trigger_mode == "rctrl_only" and is_right_ctrl:
+                            if is_keydown:
+                                self.last_alt_event_time = time.time()
+                                if not self.is_recording:
+                                    self.hook_event_queue.put_nowait(("START", "RCTRL"))
+                                return 1
+                            elif is_keyup:
+                                if self.is_recording and self.record_trigger_key == "RCTRL":
+                                    self.hook_event_queue.put_nowait(("STOP", "RCTRL"))
+                                return 1
                         if is_keydown:
                             self.physical_ctrl_down = True
                             if vk == VK_LCONTROL:
@@ -1250,7 +1326,7 @@ class VoiceTypingApp:
                             self.physical_ctrl_down = False
                         return user32.CallNextHookEx(self.hook_id, nCode, wParam, lParam)
 
-                    if is_right_alt:
+                    if is_right_alt and self.trigger_mode in ("both_alt", "ralt_only"):
                         if is_keydown:
                             self.last_alt_event_time = time.time()
                             if not self.ralt_down:
@@ -1275,7 +1351,7 @@ class VoiceTypingApp:
                                 self.hook_event_queue.put_nowait(("STOP", "RALT"))
                             return 1
 
-                    if is_left_alt:
+                    if is_left_alt and self.trigger_mode == "both_alt":
                         if is_keydown:
                             self.last_alt_event_time = time.time()
                             if self.physical_ctrl_down:
@@ -1313,13 +1389,32 @@ class VoiceTypingApp:
                 pass
             return user32.CallNextHookEx(self.hook_id, nCode, wParam, lParam)
 
+        def low_level_mouse_handler(nCode, wParam, lParam):
+            try:
+                if nCode == 0 and wParam in (
+                    WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEWHEEL, WM_MOUSEHWHEEL
+                ):
+                    if self.lalt_down or (self.is_recording and self.record_trigger_key == "LALT"):
+                        self.lalt_combo_used = True
+                        self.hook_event_queue.put_nowait(("ABORT_COMBO", None))
+            except Exception:
+                pass
+            return user32.CallNextHookEx(self.mouse_hook_id, nCode, wParam, lParam)
+
         self._hook_proc_ref = HOOKPROC(low_level_handler)
+        self._mouse_hook_proc_ref = HOOKPROC(low_level_mouse_handler)
         kernel32.SetLastError(0)
         self.hook_id = user32.SetWindowsHookExW(
             WH_KEYBOARD_LL, self._hook_proc_ref, None, 0
         )
         err_code = kernel32.GetLastError()
-        logging.info("Keyboard hook registered: hook_id=%s (last_err=%s)", self.hook_id, err_code)
+        self.mouse_hook_id = user32.SetWindowsHookExW(
+            WH_MOUSE_LL, self._mouse_hook_proc_ref, None, 0
+        )
+        logging.info(
+            "Hooks registered: kbd=%s (err=%s), mouse=%s",
+            self.hook_id, err_code, self.mouse_hook_id,
+        )
 
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -1329,6 +1424,8 @@ class VoiceTypingApp:
     def quit_app(self, icon=None, item=None):
         if self.hook_id:
             user32.UnhookWindowsHookEx(self.hook_id)
+        if self.mouse_hook_id:
+            user32.UnhookWindowsHookEx(self.mouse_hook_id)
         if self.tray_icon:
             self.tray_icon.stop()
         os._exit(0)
@@ -1349,6 +1446,26 @@ class VoiceTypingApp:
                 "Auto-Translate ke Bahasa Inggris (Ctrl + Alt)",
                 self.toggle_translate,
                 checked=lambda item: self.translate_en,
+            ),
+            pystray.MenuItem(
+                "Tombol Rekam",
+                pystray.Menu(
+                    pystray.MenuItem(
+                        "Alt Kiri & Kanan (Anti Alt+Scroll)",
+                        lambda icon, item: self.set_trigger_mode("both_alt"),
+                        checked=lambda item: self.trigger_mode == "both_alt",
+                    ),
+                    pystray.MenuItem(
+                        "Alt Kanan Saja (Alt Kiri Bebas)",
+                        lambda icon, item: self.set_trigger_mode("ralt_only"),
+                        checked=lambda item: self.trigger_mode == "ralt_only",
+                    ),
+                    pystray.MenuItem(
+                        "Right Ctrl (Bebas Konflik App)",
+                        lambda icon, item: self.set_trigger_mode("rctrl_only"),
+                        checked=lambda item: self.trigger_mode == "rctrl_only",
+                    ),
+                ),
             ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Keluar", self.quit_app),
