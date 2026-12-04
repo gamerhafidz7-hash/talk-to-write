@@ -717,6 +717,10 @@ class VoiceTypingApp:
 
         # Lock-free audio frame stream -> Stateful Silero VAD thread
         self.audio_frame_queue = queue.SimpleQueue()
+        self.last_audio_cb_time = time.time()
+        self.zero_frame_streak = 0
+        self.force_audio_reconnect = threading.Event()
+        self._stop_requested = False
 
         # Single-slot live snapshot + ordered final queue (zero backlog!)
         self.asr_lock = threading.Lock()
@@ -818,11 +822,78 @@ class VoiceTypingApp:
             self.hud.set_state("notice", "Mode: Bahasa ID", "#10B981", duration=1.5)
 
     def audio_callback(self, indata, frames, time_info, status):
+        self.last_audio_cb_time = time.time()
         samples = indata[:, 0].copy()
+        peak = float(np.max(np.abs(samples)))
+        if peak == 0.0:
+            self.zero_frame_streak += 1
+        else:
+            self.zero_frame_streak = 0
         if self.is_recording:
             rms = float(np.sqrt(np.mean(samples ** 2)))
             self.hud.set_level(rms)
         self.audio_frame_queue.put(("AUDIO", samples))
+
+    def _refresh_audio_now(self, icon=None, item=None):
+        self.force_audio_reconnect.set()
+        self.hud.set_state("notice", "Menyegarkan Mikrofon...", "#10B981", duration=1.5)
+
+    def _audio_supervisor_loop(self):
+        """Pantau stream mikrofon; otomatis reconnect setelah Windows sleep/wake atau USB reset."""
+        first_open = True
+        while not self._stop_requested:
+            stream = None
+            try:
+                if not first_open:
+                    try:
+                        sd._terminate()
+                        time.sleep(0.25)
+                        sd._initialize()
+                    except Exception as e:
+                        logging.warning("PortAudio re-init warning: %s", e)
+
+                dev_info = sd.query_devices(kind="input")
+                dev_name = dev_info.get("name", "default")
+                self.last_audio_cb_time = time.time()
+                self.zero_frame_streak = 0
+                self.force_audio_reconnect.clear()
+
+                stream = sd.InputStream(
+                    samplerate=SAMPLE_RATE,
+                    channels=CHANNELS,
+                    dtype="float32",
+                    blocksize=VAD_WINDOW_SAMPLES,
+                    callback=self.audio_callback,
+                )
+                stream.start()
+                logging.info("Audio InputStream active on %r (blocksize=%d)", dev_name, VAD_WINDOW_SAMPLES)
+
+                if first_open:
+                    first_open = False
+                    self.hud.set_state("notice", "VoiceTyping v8 Siap · Tahan Alt", "#10B981", duration=2.5)
+                    play_soft_chime(880.0, 0.05)
+
+                while not self._stop_requested:
+                    if self.force_audio_reconnect.wait(timeout=1.0):
+                        logging.info("Manual audio stream refresh requested")
+                        break
+                    stale_sec = time.time() - self.last_audio_cb_time
+                    if not stream.active or stale_sec > 2.5 or self.zero_frame_streak >= 100:
+                        logging.warning(
+                            "Audio stream dead/zombie (active=%s, stale=%.2fs, zero_streak=%d) -> reconnecting...",
+                            stream.active, stale_sec, self.zero_frame_streak,
+                        )
+                        break
+            except Exception as e:
+                logging.error("Audio supervisor error: %s", e)
+                time.sleep(2.0)
+            finally:
+                if stream is not None:
+                    try:
+                        stream.stop()
+                        stream.close()
+                    except Exception:
+                        pass
 
     def _submit_live_snapshot(self, session_id: int, utterance_id: int, audio_np: np.ndarray, translate_en: bool):
         with self.asr_lock:
@@ -1125,6 +1196,9 @@ class VoiceTypingApp:
         self.last_alt_event_time = now
         self.prev_ended_sentence = True
         self.emitter.reset()
+
+        if (time.time() - self.last_audio_cb_time) > 2.0 or self.zero_frame_streak >= 100:
+            self.force_audio_reconnect.set()
 
         self.worker_client.prewarm_async()
         self.audio_frame_queue.put(("START", (self.session_id, self.translate_en)))
@@ -1433,6 +1507,9 @@ class VoiceTypingApp:
     def run(self):
         logging.info("Starting VoiceTypingApp v8 (Silero VAD v6 + LocalAgreement-2 Live Stream)...")
         self._build_icon_cache()
+        if (time.time() - self.last_audio_cb_time) > 2.0 or self.zero_frame_streak >= 100:
+            self.force_audio_reconnect.set()
+
         self.worker_client.prewarm_async()
         self.hud.start_thread()
         threading.Thread(target=self._hook_event_worker, daemon=True).start()
@@ -1440,6 +1517,7 @@ class VoiceTypingApp:
         threading.Thread(target=self._asr_worker_loop, daemon=True).start()
         threading.Thread(target=self._start_keyboard_hook, daemon=True).start()
         threading.Thread(target=self._watchdog_loop, daemon=True).start()
+        threading.Thread(target=self._audio_supervisor_loop, daemon=True).start()
 
         menu = pystray.Menu(
             pystray.MenuItem(
@@ -1467,6 +1545,7 @@ class VoiceTypingApp:
                     ),
                 ),
             ),
+            pystray.MenuItem("Refresh Mikrofon", self._refresh_audio_now),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Keluar", self.quit_app),
         )
@@ -1476,18 +1555,7 @@ class VoiceTypingApp:
             "VoiceTyping AI - Standby (Tahan Alt untuk bicara)",
             menu,
         )
-
-        with sd.InputStream(
-            samplerate=SAMPLE_RATE,
-            channels=CHANNELS,
-            dtype="float32",
-            blocksize=VAD_WINDOW_SAMPLES,
-            callback=self.audio_callback,
-        ):
-            logging.info("Audio InputStream active on default microphone (blocksize=%d)", VAD_WINDOW_SAMPLES)
-            self.hud.set_state("notice", "VoiceTyping v8 Siap · Tahan Alt", "#10B981", duration=2.5)
-            play_soft_chime(880.0, 0.05)
-            self.tray_icon.run()
+        self.tray_icon.run()
 
 
 if __name__ == "__main__":
